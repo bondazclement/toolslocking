@@ -1,0 +1,25 @@
+# Fichiers temporaires et de développement
+*.pyc
+__pycache__/
+*.swp
+*.swo
+
+# Fichiers de configuration locaux
+.env
+
+# Fichiers de build et de dépendances
+node_modules/
+package-lock.json
+
+# Fichiers de logs
+*.log
+
+# Fichiers de test temporaires
+tests/temp/
+
+# Fichiers de développement spécifiques à l'IDE
+.vscode/
+.idea/
+
+# Fichiers de mémoire ou de cache
+.vibe/
