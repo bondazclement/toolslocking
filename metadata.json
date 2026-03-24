@@ -1,8 +1,9 @@
 {
   "name": "LautreEssone EncFS",
-  "description": "Monter/démonter un dossier chiffré avec encfs.",
+  "description": "Indicateur dans la barre supérieure pour monter/démonter un dossier chiffré avec encfs.",
   "uuid": "lautreessone-encfs@example.com",
-  "shell-version": ["46"],
+  "shell-version": ["49"],
   "url": "https://github.com/ton-utilisateur/lautreessone-encfs-extension",
-  "version": 1
+  "version": 1,
+  "icon": "folder-encrypted-symbolic"
 }

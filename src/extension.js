@@ -1,156 +1,176 @@
-const { Gio, GLib, St, Gtk } = imports.gi;
-const Main = imports.ui.main;
-const PanelMenu = imports.ui.panelMenu;
-const PopupMenu = imports.ui.popupMenu;
+import GObject from 'gi://GObject';
+import St from 'gi://St';
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { ModalDialog } from 'resource:///org/gnome/shell/ui/modalDialog.js';
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-let encfsExtension;
+// Chemins des dossiers (utilise le dossier personnel dynamiquement)
+const HOME_DIR = GLib.get_home_dir();
+const DIR_CIPHER = `${HOME_DIR}/Documents/lautreessone_chiffre`;
+const DIR_CLEAR = `${HOME_DIR}/Documents/lautreessone_clair`;
 
-function init() {
-    encfsExtension = new EncFSExtension();
-}
+/**
+ * Boîte de dialogue native GNOME Shell pour le mot de passe.
+ * Compatible avec GNOME 45+. N'utilise PAS GTK, mais l'API St native.
+ */
+const PasswordDialog = GObject.registerClass(
+class PasswordDialog extends ModalDialog {
+    _init(onPasswordSubmitted) {
+        super._init({ styleClass: 'prompt-dialog' });
 
-function enable() {
-    Main.panel.addToStatusArea('lautreessone-encfs', encfsExtension);
-}
+        let mainContentBox = new St.BoxLayout({
+            style_class: 'prompt-dialog-main-layout',
+            vertical: true,
+        });
+        this.contentLayout.add_child(mainContentBox);
 
-function disable() {
-    encfsExtension.destroy();
-    encfsExtension = null;
-}
+        let label = new St.Label({
+            text: 'Mot de passe pour LautreEssone EncFS :',
+            style_class: 'prompt-dialog-headline',
+        });
+        mainContentBox.add_child(label);
 
-const EncFSExtension = class extends PanelMenu.Button {
-    constructor() {
-        super(0.0, 'LautreEssone EncFS', false);
-        
-        // Ajouter une icône (optionnel)
+        // Champ de texte caché pour le mot de passe
+        this._entry = new St.Entry({
+            style_class: 'prompt-dialog-password-entry',
+            can_focus: true,
+        });
+        this._entry.clutter_text.set_password_char('\u25cf'); // Caractère point (caché)
+        mainContentBox.add_child(this._entry);
+
+        this.setInitialKeyFocus(this._entry);
+
+        // Bouton Annuler
+        this.addButton({
+            label: 'Annuler',
+            action: () => this.close(),
+            key: Clutter.KEY_Escape,
+        });
+
+        // Bouton Monter (par défaut sur Entrée)
+        this.addButton({
+            label: 'Monter',
+            action: () => {
+                let pwd = this._entry.get_text();
+                this.close();
+                onPasswordSubmitted(pwd);
+            },
+            default: true,
+        });
+    }
+});
+
+/**
+ * L'indicateur (icône) qui apparaît dans la barre supérieure.
+ */
+const EncFSIndicator = GObject.registerClass(
+class EncFSIndicator extends PanelMenu.Button {
+    _init() {
+        super._init(0.0, 'LautreEssone EncFS');
+
+        // Création de l'icône de cadenas
         let icon = new St.Icon({
             icon_name: 'folder-encrypted-symbolic',
-            style_class: 'system-status-icon'
+            style_class: 'system-status-icon',
         });
-        this.add_actor(icon);
-        
-        // Ajouter un menu pour monter/démonter
-        this._addMenuItems();
+        this.add_child(icon);
+
+        // Ajout des entrées du menu contextuel
+        this._mountItem = new PopupMenu.PopupMenuItem('Monter le dossier');
+        this._mountItem.connect('activate', () => this._showPasswordDialog());
+        this.menu.addMenuItem(this._mountItem);
+
+        this._unmountItem = new PopupMenu.PopupMenuItem('Démonter le dossier');
+        this._unmountItem.connect('activate', () => this._unmountEncFS());
+        this.menu.addMenuItem(this._unmountItem);
     }
 
-    _addMenuItems() {
-        // Bouton pour monter
-        let mountItem = new PopupMenu.PopupMenuItem('Monter le dossier');
-        mountItem.connect('activate', () => this._showPasswordDialog('mount'));
-        this.menu.addMenuItem(mountItem);
-        
-        // Bouton pour démonter
-        let unmountItem = new PopupMenu.PopupMenuItem('Démonter le dossier');
-        unmountItem.connect('activate', () => this._unmountEncFS());
-        this.menu.addMenuItem(unmountItem);
+    _showPasswordDialog() {
+        let dialog = new PasswordDialog((pwd) => this._mountEncFS(pwd));
+        dialog.open();
     }
 
-    _showPasswordDialog(action) {
-        let dialog = new Gtk.MessageDialog({
-            text: 'Mot de passe requis',
-            secondary_text: 'Veuillez entrer le mot de passe pour monter le dossier chiffré.',
-            buttons: Gtk.ButtonsType.OK_CANCEL,
-            message_type: Gtk.MessageType.QUESTION
-        });
-        
-        let passwordEntry = new Gtk.Entry({
-            visibility: false,
-            placeholder_text: 'Mot de passe'
-        });
-        dialog.get_content_area().add(passwordEntry);
-        dialog.show_all();
-        
-        dialog.connect('response', (widget, response) => {
-            if (response === Gtk.ResponseType.OK) {
-                let password = passwordEntry.get_text();
-                if (action === 'mount') {
-                    this._mountEncFS(password);
-                }
-            }
-            dialog.destroy();
-        });
-    }
-
-    _showErrorDialog(message) {
-        let dialog = new Gtk.MessageDialog({
-            text: 'Erreur',
-            secondary_text: message,
-            buttons: Gtk.ButtonsType.OK,
-            message_type: Gtk.MessageType.ERROR
-        });
-        dialog.show_all();
-        dialog.connect('response', (widget, response) => {
-            dialog.destroy();
-        });
-    }
-
+    /**
+     * Monte le dossier chiffré en utilisant Gio.Subprocess.
+     * C'est ASYNCHRONE et non-bloquant pour l'interface de GNOME.
+     */
     _mountEncFS(password) {
         try {
-            // Exécuter la commande encfs avec le mot de passe
+            // Commande sécurisée : --stdinpass pour ne pas afficher le MDP dans les logs
             let subprocess = new Gio.Subprocess({
-                argv: ['encfs', '--standard', GLib.get_home_dir() + '/Documents/lautreessone_chiffre', GLib.get_home_dir() + '/Documents/lautreessone_clair'],
-                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+                argv: ['encfs', '--standard', '--stdinpass', DIR_CIPHER, DIR_CLEAR],
+                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE | Gio.SubprocessFlags.STDIN_PIPE
             });
+            
             subprocess.init(null);
             
-            // Écrire le mot de passe dans stdin
-            let stdin = subprocess.get_stdin_pipe();
-            stdin.write(password + '\n');
-            stdin.close(null);
-            
-            // Attendre la fin du processus
-            let success = subprocess.wait_check(null);
-            if (success) {
-                this._showErrorDialog('Dossier monté avec succès.');
-            } else {
-                this._showErrorDialog('Échec du montage. Vérifiez le mot de passe ou les dossiers.');
-            }
+            // Écrit le MDP de manière asynchrone sur stdin et lit la sortie
+            subprocess.communicate_utf8_async(password + '\n', null, (proc, res) => {
+                try {
+                    let [, stdout, stderr] = proc.communicate_utf8_finish(res);
+                    if (proc.get_successful()) {
+                        Main.notify('LautreEssone', 'Dossier monté avec succès.');
+                    } else {
+                        Main.notifyError('Erreur de montage', stderr || 'Mot de passe incorrect ou erreur réseau.');
+                    }
+                } catch (e) {
+                    Main.notifyError('Erreur', e.message);
+                }
+            });
         } catch (e) {
-            this._showErrorDialog('Erreur : ' + e.message);
+            Main.notifyError('Erreur fatale', e.message);
         }
     }
 
+    /**
+     * Démonte le dossier chiffré en utilisant fusermount -u. Asynchrone.
+     */
     _unmountEncFS() {
         try {
-            // Vérifier si le dossier est monté
-            let isMounted = this._checkIfMounted();
-            if (!isMounted) {
-                this._showErrorDialog('Le dossier n\'est pas monté.');
-                return;
-            }
-            
-            // Exécuter la commande fusermount
             let subprocess = new Gio.Subprocess({
-                argv: ['fusermount', '-u', GLib.get_home_dir() + '/Documents/lautreessone_clair'],
+                argv: ['fusermount', '-u', DIR_CLEAR],
                 flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
             });
+            
             subprocess.init(null);
             
-            // Attendre la fin du processus
-            let success = subprocess.wait_check(null);
-            if (success) {
-                this._showErrorDialog('Dossier démonter avec succès.');
-            } else {
-                this._showErrorDialog('Échec du démontage. Vérifiez que le dossier est monté.');
-            }
+            subprocess.communicate_utf8_async(null, null, (proc, res) => {
+                try {
+                    let [, stdout, stderr] = proc.communicate_utf8_finish(res);
+                    if (proc.get_successful()) {
+                        Main.notify('LautreEssone', 'Dossier démonté avec succès.');
+                    } else {
+                        Main.notifyError('Erreur de démontage', stderr || 'Le dossier n\'est probablement pas monté.');
+                    }
+                } catch (e) {
+                    Main.notifyError('Erreur', e.message);
+                }
+            });
         } catch (e) {
-            this._showErrorDialog('Erreur : ' + e.message);
+            Main.notifyError('Erreur fatale', e.message);
         }
+    }
+});
+
+/**
+ * Classe principale de l'extension, exportée pour GNOME 45+.
+ */
+export default class LautreEssoneExtension extends Extension {
+    enable() {
+        this._indicator = new EncFSIndicator();
+        // Ajoute l'icône à la zone d'état (Status Area) de la barre supérieure (Panel)
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
     }
 
-    _checkIfMounted() {
-        try {
-            let subprocess = new Gio.Subprocess({
-                argv: ['mount'],
-                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
-            });
-            subprocess.init(null);
-            
-            let [, stdout, ] = subprocess.communicate_utf8(null, null);
-            return stdout.includes('lautreessone_clair');
-        } catch (e) {
-            this._showErrorDialog('Erreur lors de la vérification du montage : ' + e.message);
-            return false;
+    disable() {
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
         }
     }
-};
+}
